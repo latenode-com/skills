@@ -86,6 +86,7 @@ The same completed parameters successfully ran through `run_action_node_once` an
 
 ## Validation behavior
 
+- Keys that exist only in the answer of this tool (for example table columns `field_<id>`) are rejected by `patch_scenario` with `Unknown parameter key` until you have called `get_dynamic_node_parameters` for the **same node type** and the same selection. A call for another node type does not count.
 - Missing required earlier fields returns a validation error instead of the next cascade fields.
 - Some core nodes such as `http_request` do not have dynamic system metadata even if a select parameter is marked dynamic. Use this tool for node types that actually expose a dynamic cascade.
 - A stale or unauthenticated connection may fail while loading options; try another valid saved connection or reauthenticate it.

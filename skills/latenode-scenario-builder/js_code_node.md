@@ -25,7 +25,8 @@ Control the runtime with the `use_bun` parameter:
 - Server creation (`Bun.serve`) and listening on ports are not supported.
   Neither runtime supports TypeScript/JSX syntax — write plain JavaScript only (no type annotations, interfaces, or generics).
 #### Runtime facts & limits
-- **`run()` argument object.** The injected argument object exposes `{ execution_id, data, store, db }`. You normally only need `data`; destructure the others when required. `data` is **not** automatically populated with every previous node output. Declared `@CustomParams` are available by key (strings, numbers, connections — **never a file**; a `connection` value arrives as a JSON string, see CONNECTION below). An upstream **file** is only available via a hardcoded accessor in the source, for example `data["{{$image_0.result.fileInfo.content}}"]`. There is no CustomParams type that can take file content.
+- **`run()` argument object.** The injected argument object exposes `{ execution_id, data, store, db }`. You normally only need `data`; destructure the others when required. `data` is **not** automatically populated with every previous node output. Declared `@CustomParams` are available by key (strings, numbers, connections — **never a file**; a `connection` value arrives as a JSON string, see CONNECTION below). Any upstream value can also be read by a hardcoded accessor in the source, `data["{{$Node.field}}"]`. A path that does not exist gives the **string** `"null"`, not `null`. A file is available only this way.
+- **`{{` anywhere in the code is an expression**, also inside a string or a comment, and breaks the node (`Unexpected symbol`). Build literal braces as `"{" + "{"`.
 - **Variables via `store`** (all calls are `async`; values become available to other nodes after the JS node runs once):
 - Scenario-local (string values only, scoped to the current scenario):
 ```javascript
@@ -63,7 +64,7 @@ Use `axios` for all HTTP requests.
 - Never ask the user to install packages manually. Simply import what you need.
 - Pin a version with `@` when you need one, e.g. `import _ from 'lodash@4.16.6'` or `import axios from 'axios@^1.2.0'`.
 - Use `import`, never `require`. Use `axios`, never `fetch`.
-- If you run a node before installation finishes you get `Dependency installation is not yet completed` — wait a few seconds and retry.
+- If you run a node before installation finishes you get `Dependency installation is not yet completed` or `builder not build yet` — wait 5-10 seconds and retry.
 #### Returning Files (MANDATORY FORMAT)
 **This is the ONLY valid way to return files. Any other format will fail.**
 **Available functions** (both are GLOBAL, never import them):
@@ -129,88 +130,16 @@ files: files(['a.txt', 'b.txt'])   // TOO DEEP
 ```
 #### Reading Files from Previous Nodes (STRICT)
 
-**There is no CustomParams type for file content.** Putting `{{$3.result.fileInfo.content}}` (or any `...content` path) into a custom parameter **breaks** the node. Custom params may be `string`, `int`, `connection`, etc. They cannot receive a file and pass it into `data`.
-
-The file accessor **must be hardcoded in the source**, in this format (middle segments follow the real upstream output; the leaf is always `content`):
+A file never goes through `@CustomParams`, that breaks the node. Hardcode the accessor in the source, the value is a **path to a temporary file**:
 
 ```javascript
-const webpContent = data["{{$3.result.fileInfo.content}}"];
+import fs from "fs";
+const path = data["{{$Load.file.content}}"];
+if (!path || path === "null") throw new Error("File not found, check the path");
+const buffer = fs.readFileSync(path);
 ```
 
-Equivalent numbered access with backticks:
-
-```javascript
-const webpContent = data["{{3.`result`.`fileInfo`.`content`}}"];
-```
-
-Then decode bytes with **`latin1`** (any other encoding corrupts the file):
-
-```javascript
-if (!webpContent) {
-  throw new Error("File content not found.");
-}
-const imageBuffer = Buffer.from(webpContent, "latin1");
-```
-
-When a **JavaScript** node returns `file: file("name.csv")`, the next JS node reads it as **`data["{{$2.file.content}}"]`** (node 2 = the JS that returned the file). There is no `result` wrapper. The official CSV docs example `{{2.result.file.content}}` is for nodes whose output is nested under `result` — a JS `file()` return is top-level `file.content`.
-
-`@CustomParams` stays valid for email body, recipient, Gmail connection, API keys — not for the file.
-
-**Forbidden**
-
-```javascript
-/** @CustomParams
-{ "image_file": { "type": "string", "title": "Image file" } }
-*/
-// then data.image_file = "{{$3.result.fileInfo.content}}"  — this will break
-```
-
-**Mandatory sequence when you also need to return a new file to downstream nodes:** read via `data["{{$image_0....content}}"]` (or `data["{{$3....content}}"]`) → bytes (`Buffer.from(..., "latin1")` **or** `fs.readFileSync` if the accessor is a temp path) → modify → `fs.writeFileSync` → return `file(...)` / `files(...)` at the first level only.
-
-Official Handling Files example (temp path + CSV transform + `file()`). Same rule: accessor hardcoded in source, never a custom parameter:
-
-```javascript
-import fs from 'fs';
-
-export default async function run({ data }) {
-  // 1) Get the temporary file path from Node 2 output
-  const contentFilePath = data["{{2.result.file.content}}"];
-
-  if (!contentFilePath) {
-    throw new Error(
-      'File path not found. Check that Node 2 outputs result.file.content and insert it via the helper widget.'
-    );
-  }
-
-  // 2) Read file as a Buffer
-  const contentFileBuffer = fs.readFileSync(contentFilePath);
-
-  // 3) Modify (example: add ',"Processed"' column to each CSV row)
-  const csvContent = contentFileBuffer.toString('utf8');
-  const rows = csvContent.split('\n');
-
-  const header = rows[0] ?? '';
-  const processedRows = [header];
-
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row || row.trim() === '') continue;
-    processedRows.push(`${row.trim()},"Processed"`);
-  }
-
-  const processedCsvString = processedRows.join('\n');
-  const processedFileBuffer = Buffer.from(processedCsvString, 'utf8');
-
-  // 4) Write and return as a file output
-  const newFileName = 'processed_data.csv';
-  fs.writeFileSync(newFileName, processedFileBuffer);
-
-  return {
-    file: file(newFileName),
-    fileType: 'text/csv',
-  };
-}
-```
+The middle of the path depends on the producing node, and a file from a webhook form is read without `content`. Paths, a full example and the exceptions: **[Working with Files](working_with_files.md)**.
 #### Custom Parameter Types Reference
 The JS code node supports custom parameters for dependency injection into your code.
 The custom parameters schema is declared as a meta comment at the top of the code.
@@ -232,14 +161,14 @@ For example:
 */
 ```
 In this example, the custom parameters are accessed via `data.api_key` and `data.endpoint` in your code.
-Do **not** declare a custom parameter for a file. There is no CustomParams type that can accept file content. Hardcode `data["{{$3.result.fileInfo.content}}"]` (or that node's real `...content` path) in the source.
+A template in a `string` parameter always arrives as text: an array or object as JSON (use `JSON.parse`), a number as `"12.500000"`, a missing value as `"null"`. The hardcoded accessor behaves the same way.
 Important: `@CustomParams` is usually at the top of the code. A live Gmail+attachment example used `import` first, then `@CustomParams`, then the rest, and ran successfully.
 ##### JS code writing strategy
 - First, write the JS code and describe your custom parameters schema inside your code.
-- Then set the code parameter's value directly in the node's `parameters` object via `create_scenario` (new scenario) or `patch_scenario` / `update_scenario` (existing scenario). Prefer `patch_scenario` `updateNodeParameters` for an existing JS node.
+- Then set the code parameter's value directly in the node's `parameters` object via `create_scenario` (new scenario) or `patch_scenario` / `update_scenario` (existing scenario). For an existing node `updateNodeParameters` changes the code and the values of existing parameters.
+- **A new key in `@CustomParams` is rejected by `updateNodeParameters`** (`Unknown parameter key`), also after the new code is saved. Use `replaceNode` with the code and all values, then check the templates of other nodes. Or skip the parameter and read the value in the source: `data["{{$Node.field}}"]`.
 - Confirm the parameter's exact key and current schema via the `params` array returned by `search_node_types` for this node's alias.
 - Fill custom parameter values as usual parameter values.
-  Remember: when you change the `@CustomParams` schema you will be provided with a new parameters schema and values based on the new schema.
 ##### CONNECTION
 For API tokens, keys, authorization data (object with an `access_token` or `api_key` field):
 ```json
@@ -257,7 +186,7 @@ Usage: the parameter arrives in `data` as a **JSON string**, not an object. `dat
 const conn = JSON.parse(data.api_connection);
 const token = conn.access_token;
 ```
-The parsed object holds the connection fields (for OAuth connections: `access_token`, `code_verifier`, `meta_data`).
+The fields depend on the connection type: `access_token` for OAuth and most bots, `api_key` for services with a key, `username`, `password`, `host`, `port` for mail. All values are strings.
 
 Alternatives without a `connection` custom parameter:
 - Hardcode the accessor in the source: `const token = data["{{#<CONNECTION_ID>.access_token}}"];` (same pattern as file accessors).
@@ -390,7 +319,7 @@ Build it using the JS code writing strategy above (write code with its `@CustomP
 - Always `export default async function run(...)` and always return an object (`{}` if nothing to return); never return primitives.
 - Use `import`, never `require`; use `axios`, never `fetch`.
 - Pin npm versions with `@` for reproducibility; rely on auto-install (never tell the user to install).
-- Externalize user-controlled **non-file** configuration (API keys, emails, IDs) via `@CustomParams`. An upstream file is **only** `data["{{$3.result.fileInfo.content}}"]` (or that node's real `...content` path) hardcoded in the source — never a custom parameter. Decode with `Buffer.from(..., "latin1")`.
+- Externalize user-controlled **non-file** configuration (API keys, emails, IDs) via `@CustomParams`. An upstream file is read by a hardcoded accessor and `fs.readFileSync`.
 - Wrap I/O (HTTP, file, storage) in try/catch; return structured errors (`{ status: "error", message }`) or `throw` for unrecoverable cases.
 - Keep within the 2-minute limit; use `Promise.all` for independent requests; split heavy work across multiple JS nodes.
 - Use `console.log` for debugging (Log tab); never log secrets.

@@ -43,12 +43,12 @@ Do **not** create a scenario only to run a single action once. Prefer `run_actio
 **Output**
 
 - The action result in the **same** response (no separate scenario to open).
-- If the node needs an app connection and none work, the response includes a **link to create a new authorization**.
+- A wrong or expired connection gives an error such as `Connection not found`. The tool does not offer a link, `create_connection` does.
 
 **Notes**
 
 - Distinct from `run_node_once`: **no `scenarioId`**. You do not select a node on the canvas.
-- Existing connections are tried first, **most recently updated first**. If none work, complete the authorization link, then call the tool again.
+- The connection field is required, the server does not pick a connection for you. Take the ID from `search_connections`, newest first, and repeat the call with the next one if it fails.
 - Required parameters are validated **before** the action runs.
 - The run is cancelled after **100 seconds**.
 - The helper scenario is **hidden** from the Scenarios list. Do not promise that the run appears in the user's normal scenario History or Statistics.
@@ -63,15 +63,7 @@ Do **not** create a scenario only to run a single action once. Prefer `run_actio
    - If none work or none exist — call `create_connection`, surface any returned `url` to the user for OAuth, wait until they confirm, then continue.
 3. **Cascade parameters** — set what you know, then call `get_dynamic_node_parameters` with `nodeTypeAlias` + `currentParameters`. Repeat until no further dependent fields remain. See `dynamic_params.md`.
 4. **Run** — call `run_action_node_once` with `nodeTypeAlias` and the filled `parameters`. For large row-like output keep `compactOutput: true` (arrays truncated to five items).
-5. **On auth failure** — give the user the authorization link from the response; after they finish, call `run_action_node_once` again with the same parameters (or a newly created connection id).
-
-## Authorizations
-
-Same authorizations as in the visual builder.
-
-- Try **existing** authorizations for that app, newest first.
-- If none work, send a create-authorization link; finish it in the browser, then ask the agent again.
-- Until the authorization is ready, the action will keep failing — do not invent credentials or paste secrets into node fields as plaintext chat echoes.
+5. **On auth failure** — try the next saved connection, then `create_connection` / `reauthenticate_connection`: give the user the returned `url` and call `run_action_node_once` again with that connection id after they finish.
 
 ## Example user prompts (one prompt ≈ one action)
 

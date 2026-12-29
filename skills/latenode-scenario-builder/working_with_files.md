@@ -37,6 +37,9 @@ The path **before** `content` / `extension` / `filename` comes from **that node'
 | `{{$3.result.fileInfo.content}}` | **This path is not universal.** Image Generation (`fileInfo`) is one node that happens to nest the file under `result.fileInfo`. Other nodes will not have `fileInfo`. |
 | `{{$3.result.fileInfo.extension}}` | Same node: extension only |
 | `{{$3.result.fileInfo.filename}}` | Same node: filename only |
+| `{{$3.file.content}}` | A JavaScript node that returned `file: file("name.csv")`, no `result` wrapper |
+| `{{$3.result.choices.[0].message.images.[0].content}}` | AI GPT Router / All Image Generation Models |
+| `{{$3.result.file.content}}` | Telegram "download attachment" action |
 
 If the output is an **array** of files, still end on `content` (or `extension` / `filename`), with an index:
 
@@ -44,10 +47,12 @@ If the output is an **array** of files, still end on `content` (or `extension` /
 {{$3.body.files.[0].content}}
 ```
 
+**Exception: a file uploaded to a webhook by a form** (`multipart/form-data`). There `content` is cut off, pass the whole object `{{$Hook.body.file}}`, both in node fields and in JS (`data["{{$Hook.body.file}}"]`). An upload of 100 bytes or less is rejected by the platform itself with `417 cant read multipart body: EOF`, so test with a larger file and tell the user. A file sent as the raw request body (`Content-Type: image/png`) reaches JavaScript as one base64 string in `body`.
+
 Wrong:
 
 ```text
-{{$3.body.file}}
+{{$3.result.file}}
 {{$3.result.fileInfo}}
 {{$image_0.result.fileInfo}}
 ```
@@ -72,7 +77,7 @@ Right (bytes):
 }
 ```
 
-For a typical webhook/file node the value would be `{{$3.body.file.content}}`. The Gmail field description also allows a public file URL in the value; for a file produced earlier in the scenario, use the `content` leaf, not the parent object.
+The Gmail field description also allows a public file URL in the value; for a file produced earlier in the scenario, use the `content` leaf, not the parent object.
 
 #### What a file object looks like in output
 
@@ -109,201 +114,35 @@ Use `.content` / `.extension` / `.filename` on whatever object actually contains
 3. **Passing files between nodes**:
    - Same rule: destination file inputs get `content`, not the parent.
 
-4. **JavaScript nodes (STRICT):**
-   - There is **no** CustomParams type for file content. A custom string/connection field **cannot** take `{{$3.result.fileInfo.content}}` (or any `...content` path) and pass it into `data`. That breaks the node.
-   - Hardcode the accessor **in the source**, this format (middle segments from the live output; leaf always `content`):
-
-```javascript
-const webpContent = data["{{$3.result.fileInfo.content}}"];
-const imageBuffer = Buffer.from(webpContent, "latin1");
-```
-
-   - Or, when the accessor is a **temp path**: `const contentFilePath = data["{{2.result.file.content}}"];` then `fs.readFileSync(contentFilePath)`, then write + `file()`.
-   - Equivalent numbered form: `data["{{3.`result`.`fileInfo`.`content`}}"]`.
-   - Typical other nodes: `data["{{$3.body.file.content}}"]`.
-   - After a JS node `return { file: file("name.csv") }`, the next JS reads `data["{{$2.file.content}}"]` (no `result` wrapper).
-`@CustomParams` is fine for text, recipient, Gmail connection — **never** for a file. Do **not** put `{{$3.result.fileInfo.content}}` (or any `...file...content` path) in `parameters` next to `code`. That is a CustomParams *value* and it breaks. The file exists only as `data["{{3.`result`.`fileInfo`.`content`}}"]` inside the source.
+4. **JavaScript nodes (STRICT):** see "Reading an upstream file inside the JavaScript node" below.
 
 #### Files in AI Agent tool nodes (IMPORTANT)
 
 AI Agents cannot work with binary data. You cannot pass files between tools, and you cannot return a file produced inside a tool. AI Agents work only with text data. Even if a tool returns a text file as a file object (rather than a string), the AI Agent cannot consume it. Return text-file contents as a string and use them in your code if needed.
 
-#### Reading an upstream file inside the JavaScript node (official pattern)
+#### Reading an upstream file inside the JavaScript node
 
-**Only** a hardcoded `data["{{$image_0....content}}"]` (or `data["{{$7....content}}"]`) in the source. Never a custom parameter.
-
-1. **Read bytes** — accessor must end with `content`. Decode with `latin1` or the file is corrupted:
-
-```javascript
-const webpContent = data["{{$3.result.fileInfo.content}}"];
-if (!webpContent) {
-  throw new Error("File content not found.");
-}
-const imageBuffer = Buffer.from(webpContent, "latin1");
-```
-
-2. If you need to **return** a file to downstream no-code nodes: write with `fs.writeFileSync`, then wrap with `file(...)` at the first level.
-
-The same hardcoded accessor is also used when the platform gives a **temporary filesystem path** (official Handling Files example). Then read with `fs.readFileSync`, modify, write a new file, return `file(...)`. Do not put the path in CustomParams.
+- **Only** a hardcoded accessor in the source, `data["{{$Node....content}}"]`. There is no CustomParams type for a file: a `...content` path as a parameter value breaks the node.
+- The accessor returns a **path to a temporary file**, read it with `fs.readFileSync`. Do not decode the value itself with `Buffer.from(value, "latin1")`, that gives the bytes of the path. Checked on generated images, files returned by JavaScript and mail attachments.
+- If the path is wrong the accessor returns the string `"null"`.
+- To return a file: `fs.writeFileSync`, then `file(...)` / `files([...])` at the first level of the returned object.
 
 ```javascript
 import fs from 'fs';
 
 export default async function run({ data }) {
-  // 1) Temporary file path from Node 2 — hardcoded, ends with content
-  const contentFilePath = data["{{2.result.file.content}}"];
+  // 1) Temporary file path from the upstream node: hardcoded, ends with content
+  const path = data["{{$Download.result.file.content}}"];
+  if (!path || path === "null") throw new Error("File not found, check the path in the real output");
 
-  if (!contentFilePath) {
-    throw new Error(
-      'File path not found. Check that Node 2 outputs result.file.content and insert it via the helper widget.'
-    );
-  }
+  // 2) Read and change (example: add a "Processed" column to a CSV)
+  const rows = fs.readFileSync(path).toString("utf8").split("\n").filter(r => r.trim() !== "");
+  const result = rows.map((row, i) => i === 0 ? `${row.trim()},"Status"` : `${row.trim()},"Processed"`).join("\n");
 
-  // 2) Read file as a Buffer
-  const contentFileBuffer = fs.readFileSync(contentFilePath);
-
-  // 3) Modify (example: add ',"Processed"' column to each CSV row)
-  const csvContent = contentFileBuffer.toString('utf8');
-  const rows = csvContent.split('\n');
-
-  const header = rows[0] ?? '';
-  const processedRows = [header];
-
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row || row.trim() === '') continue;
-    processedRows.push(`${row.trim()},"Processed"`);
-  }
-
-  const processedCsvString = processedRows.join('\n');
-  const processedFileBuffer = Buffer.from(processedCsvString, 'utf8');
-
-  // 4) Write and return as a file output
-  const newFileName = 'processed_data.csv';
-  fs.writeFileSync(newFileName, processedFileBuffer);
-
-  return {
-    file: file(newFileName),
-    fileType: 'text/csv',
-  };
+  // 3) Write and return as a file output
+  fs.writeFileSync("processed_data.csv", result);
+  return { file: file("processed_data.csv") };
 }
 ```
 
-Two ways to consume `data["{{...content}}"]` after the hardcoded lookup:
-
-| What the accessor returns | How to turn it into bytes |
-|---|---|
-| Binary string (e.g. Image Generation `fileInfo.content`) | `Buffer.from(value, "latin1")` |
-| Temporary filesystem path (this CSV / Handling Files example) | `fs.readFileSync(contentFilePath)` |
-
-Gmail send from JS (Image Generation file + connection custom param, **no file custom param**):
-
-```javascript
-import fs from "fs";
-import axios from "axios";
-
-/** @CustomParams
-{
-  "email_body": {
-    "type": "string",
-    "title": "Email body",
-    "required": true
-  },
-  "recipient": {
-    "type": "string",
-    "title": "Recipient email",
-    "required": true
-  },
-  "gmail_connection": {
-    "type": "connection",
-    "title": "Gmail connection",
-    "required": true
-  }
-}
-*/
-
-const ATTACHMENT_FILENAME = "final-test-sunset.webp";
-const ATTACHMENT_MIMETYPE = "image/webp";
-
-function wrapBase64(value) {
-  const lines = [];
-  for (let i = 0; i < value.length; i += 76) {
-    lines.push(value.slice(i, i + 76));
-  }
-  return lines.join("\r\n");
-}
-
-function getToken(conn) {
-  if (!conn) return "";
-  let value = conn;
-  if (typeof conn === "string") {
-    try { value = JSON.parse(conn); } catch (e) { return conn; }
-  }
-  if (typeof value === "object" && value) {
-    return value.access_token || value.api_key || value.token || "";
-  }
-  return "";
-}
-
-export default async function run({ data }) {
-  const emailBody = data.email_body || "";
-  const recipient = data.recipient || "";
-  const token = getToken(data.gmail_connection);
-
-  const webpContent = data["{{3.`result`.`fileInfo`.`content`}}"];
-  if (!webpContent) {
-    throw new Error("WebP file content not found.");
-  }
-  const imageBuffer = Buffer.from(webpContent, "latin1");
-
-  const boundary = "latenode_mime_boundary";
-  const imageB64 = wrapBase64(imageBuffer.toString("base64"));
-
-  const mime = [
-    `To: ${recipient}`,
-    `Subject: Latenode file attachment`,
-    "MIME-Version: 1.0",
-    `Content-Type: multipart/mixed; boundary="${boundary}"`,
-    "",
-    `--${boundary}`,
-    "Content-Type: text/plain; charset=UTF-8",
-    "Content-Transfer-Encoding: 7bit",
-    "",
-    emailBody,
-    "",
-    `--${boundary}`,
-    `Content-Type: ${ATTACHMENT_MIMETYPE}; name="${ATTACHMENT_FILENAME}"`,
-    `Content-Disposition: attachment; filename="${ATTACHMENT_FILENAME}"`,
-    "Content-Transfer-Encoding: base64",
-    "",
-    imageB64,
-    `--${boundary}--`,
-    ""
-  ].join("\r\n");
-
-  const raw = Buffer.from(mime, "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  const response = await axios.post(
-    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-    { raw },
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json"
-      }
-    }
-  );
-
-  return {
-    gmail_message_id: response.data.id,
-    threadId: response.data.threadId,
-    to: recipient,
-    attachment_filename: ATTACHMENT_FILENAME,
-    attachment_size: imageBuffer.length
-  };
-}
-```
+Do not write JavaScript only to send a file: Gmail, Drive, Telegram and HTTP nodes take the `content` path directly.

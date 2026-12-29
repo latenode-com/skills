@@ -138,8 +138,33 @@ Live output for `{"a":10,"b":20}` ended as `{"key":"b","value":20}` with `execut
 #### Data-flow limitations
 
 - Cycle nodes can read upstream data and outputs from earlier nodes in their own cycle chain.
-- Post-loop nodes cannot read outputs produced inside the cycle chain.
+- Post-loop nodes cannot read outputs produced inside the cycle chain, they get `null`. Collect results in a scenario variable, see below.
+- A node that throws on one item stops the loop and the whole scenario. Turn on Ignore errors for that node (`SKILL.md` → "Errors, retry and polling") if the other items must go on. An HTTP 404/500 answer does not throw.
+- To skip an item, put a `condition` on an edge inside the cycle.
 - A two-node cycle (`cycle_a` → `cycle_b` via `prevNodes`) works when the cycle root stays in `parameters.nodes`. Both nodes run once per item.
+
+#### Collect results from the loop
+
+Inside the cycle, a `set_variables` node appends to a scenario variable. No initial value and no JavaScript is needed, the variable is empty at the start of every run:
+
+```json
+{ "name": "Collect", "typeAlias": "set_variables", "parameters": { "variables": { "acc": "{{ add(_.acc; $Load.body.title) }}" } }, "prevNodes": { "Load": {} } }
+```
+
+After the loop read `{{ _.acc }}`, for example `{{ join(_.acc; ", ") }}`, `{{ length(_.acc) }}` or, for collected objects, `{{ sum(map(_.acc; "price")) }}`.
+
+- For an empty input list `_.acc` is `null`: `{{ if(empty(_.acc); 0; length(_.acc)) }}`.
+- Objects are stored as JSON strings. `map(_.acc; "field")` works on them, a direct `_.acc.[0].field` does not. If the next step needs a real list of objects, build it in one JavaScript node instead.
+- Do not use a global variable for this, it keeps the values of the previous run.
+- To write many rows into a table, no loop is needed, see **[Data and app nodes](data_and_app_nodes.md)**.
+
+#### Loop inside a loop
+
+The outer `nodes` names only the inner Iterator, the working chain is a cycle root of the **inner** one: outer `"nodes": ["Inner"]`, inner `"data": "{{$Outer.value.items}}", "nodes": ["Work"]`. `Work` reads both `$Outer.value` and `$Inner.value`. An empty inner list is skipped. Post-loop nodes go on the outer Iterator.
+
+#### Files in a loop
+
+A JavaScript node returns the list as `files: files(["a.txt", "b.txt"])`. Iterate `{{$Make.files}}`, inside the cycle the file is `{{$Each.file.content}}`, its name `{{$Each.file.filename}}`. An array of `file(...)` calls or a file inside an object gives `null`. Captions go in a second list, read by number: `{{ get($Make.titles; $Each.index) }}`.
 
 #### Testing
 

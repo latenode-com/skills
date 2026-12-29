@@ -14,7 +14,7 @@ Note: this "MCP Trigger" node is a different concept from the MCP tools you are 
 - **Unique names.** Every first node of a tool chain must have a unique, descriptive name. A missing or duplicate name fails the run.
 - **Tool Description.** Give each tool a **short but descriptive enough**, action-oriented description (e.g. "fetch current weather data"). Vague or overlong descriptions get the tool ignored or misused.
 - **Param types are implicit.** You cannot declare a type inside `fromMCP()` — the schema type is derived from the node parameter that holds the template (see "Typing of tool parameters" below). No binary/file data through tools.
-- **Agree tool schemas with the user first.** Do not silently invent tool inputs/outputs — clarify them with the user before building (see "Clarify tool input/output schemas with the user" below).
+- **Agree tool schemas with the user first**, see "Clarify tool input/output schemas with the user" below.
 
 #### Clarify tool input/output schemas with the user
 Same as with a webhook trigger, you must NOT silently decide by yourself which parameters each MCP tool accepts and what it returns.
@@ -28,7 +28,7 @@ Summarize the agreed inputs/outputs in chat before you build (tool name → argu
 #### MCP Trigger node fields
 You must fill MCP Trigger required params:
 - `description` — will be passed to the calling agent as "instructions" in the response to its initialize request.
-- `version` — will be passed in the `serverInfo.version` response field of the initialize request.
+- `version` — any text such as `0.0.1`. Clients see the scenario version in `serverInfo.version`, not this value.
 You can set the title of the MCP Trigger node — this will be passed as the MCP server name in MCP responses.
 
 #### API key authorization
@@ -52,9 +52,9 @@ When authorization is enabled, include the header in the client setup instructio
 - **OpenAI ChatGPT** and **Claude** (claude.ai / Desktop) connector UIs do not support custom headers — for these clients either keep the API key disabled or connect through a client that supports headers.
 
 #### How tools work
-When the scenario is saved and activated, the platform analyzes all connected first-level child nodes of the MCP Trigger and builds the set of tools. The tool's name and description come from the node's `name` and its `__$$internal__tool_description` parameter. To describe the parameters the tool accepts, use the `fromMCP()` function inside node parameters, e.g. `fromMCP("my_argument"; "My argument description")`. Here we declare that the tool accepts an argument `my_argument` with the description "My argument description". The system walks recursively through the whole subtree of that first-level child (including the node itself), finds every `fromMCP` call, and converts them into the tool's argument list. When the MCP tool is called by an external agent, the platform looks up the first-level node whose title matches the one in the request; the tool-call parameters become the result of the `fromMCP` calls in that tool's nodes. To return the result, use an MCP Response node — when execution reaches it, its result is sent as the tool's execution result. You cannot draw an edge from an MCP Response node to other nodes — it is final. A tool can also finish without an MCP Response node, in which case the result of one of the nodes at the end of that branch is used as the tool-call result — this variant is possible but not recommended.
+When the scenario is saved and activated, the platform analyzes all connected first-level child nodes of the MCP Trigger and builds the set of tools. The tool's name and description come from the node's `name` and its `__$$internal__tool_description` parameter. To describe the parameters the tool accepts, use the `fromMCP()` function inside node parameters, e.g. `fromMCP("my_argument"; "My argument description")`. Here we declare that the tool accepts an argument `my_argument` with the description "My argument description". The system walks recursively through the whole subtree of that first-level child (including the node itself), finds the `fromMCP` calls, and converts them into the tool's argument list. A `fromMCP` **inside another function** (`toUpper(fromMCP(...))`, `ifEmpty(fromMCP(...); 5)`) or glued to other text within one expression is not found: the argument is missing in the schema and the client never sends it. Keep `{{ fromMCP(...) }}` as an expression of its own, text around the braces is fine, and process the value in the next node. When the MCP tool is called by an external agent, the platform looks up the first-level node whose title matches the one in the request; the tool-call parameters become the result of the `fromMCP` calls in that tool's nodes. To return the result, use an MCP Response node — when execution reaches it, its result is sent as the tool's execution result. You cannot draw an edge from an MCP Response node to other nodes — it is final. A tool can also finish without an MCP Response node, in which case the result of one of the nodes at the end of that branch is used as the tool-call result — this variant is possible but not recommended.
 
-MCP Response has only one parameter, `result`. Provide a template string value that will be resolved as JSON, e.g. `{{ $SomeNode.`body`.`data` }}` or `{ "result": {{ $SomeNode.`body`.`data` }} }`. Do not use a `jsonStringify` function for this — the data-access template resolves as JSON automatically.
+MCP Response has only one parameter, `result`. Provide a template string value that will be resolved as JSON, e.g. `{{ $SomeNode.`body`.`data` }}` or `{ "result": {{ $SomeNode.`body`.`data` }} }`. An object, array or number resolves as JSON automatically. A **text** inside such an object does not get quotes, write `{ "title": {{ jsonStringify($SomeNode.`body`.`title`) }} }`.
 
 Reaching MCP Response finishes the response path, but already-started parallel branches may still continue and produce side effects. Do not place unintended write actions on parallel branches under the assumption that MCP Response cancels them.
 
@@ -151,14 +151,18 @@ In this example an MCP server is created with 2 tools:
 As stated above, you must not set or edit the `condition` the platform auto-generates on the root edges from `McpTrigger` (e.g. `{{$McpTrigger.make_post_json_request!=null}}` and `{{$McpTrigger.make_get_request!=null}}`) — seeing these in the scenario state is expected system behavior. On the edge between `make_get_request` and `RespondWithGetResult` a `condition` can be set if you need one.
 
 #### Testing an MCP Trigger scenario
-Important! When `fromMCP()` is used inside a node, that node cannot be tested in isolation with `fromMCP()` still in place — it will error, because the value is only supplied when an actual MCP tool call reaches the node from outside. There is no tool in this toolset that invokes a single MCP tool inside a scenario end-to-end (unlike a regular in-app builder session, this MCP-based workflow does not have a way to simulate an external MCP client call).
+A node with `fromMCP()` cannot run on its own, the value exists only when a client calls the tool. `run_scenario_once` does not help either, and the dev address does not answer (`MCP scheme not found`). There are two levels of testing:
 
-To build and verify a tool chain:
-1. Add the nodes to the scenario.
-2. Fill them with literal test values WITHOUT `fromMCP`, as if the calling agent had already supplied the arguments.
-3. Run the chain's action nodes individually via `run_node_once` and inspect their outputs. Do not add a second trigger or claim an end-to-end MCP test through `run_scenario_once`.
-4. Once the chain behaves correctly, replace the relevant parameter values with `fromMCP(...)` where they need to be supplied by the calling agent.
-5. Activate the scenario (see "Deployment" below). Full end-to-end verification — actually calling the tool as an external MCP client would — has to happen either by asking the user to connect their own MCP client to the activated URL and try it, or by the user manually testing it in the platform's own builder UI (which does have a request-simulation tool for this). Say so explicitly to the user instead of claiming the tool chain is fully verified.
+1. **The logic.** Build the chain with literal values instead of `fromMCP`, start it from a temporary `run_once` copy of the scenario or with `run_action_node_once`, and look at the outputs. Then put `fromMCP(...)` in.
+2. **The server.** After `release_scenario` and `activate_scenario` (ask the user first) call the production address over HTTP. It takes plain JSON-RPC, no session is needed:
+
+```bash
+curl -s -X POST "<MCP_URL>" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+# then: "method":"tools/call","params":{"name":"<tool>","arguments":{"<arg>":"<value>"}}
+```
+
+`<MCP_URL>` is `https://mcp.latenode.com/<account id>/prod/<path>`: the account id is the number in `defaultWebhookURL` of the `webhook` node, `<path>` is the `path` of the trigger. Check that `tools/list` shows every argument, and call every tool with a normal value and with one that finds nothing. If you cannot send HTTP requests, say that the server was not tested and give the user the steps.
 
 #### Transport & connecting clients
 The MCP server is exposed over the **Streamable HTTP** transport. When you give the user the URL where their MCP server is available, always say it is an HTTP-transport MCP server, and ideally include ready-to-use setup instructions for popular MCP clients, for example:

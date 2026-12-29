@@ -28,17 +28,7 @@ Quick "can operators do this?" checklist:
 | `space`     | string    | a single space character `" "`      |
 ### Data access syntax
 
-These are the **only** prefixes. They look different on purpose.
-
-| Prefix | Meaning | Write this | Never this |
-|---|---|---|---|
-| `$` + node | Node output (name or canvas number) | `{{$VarsA.plain_text}}`, `{{$1.data}}` | `{{$_.data}}` |
-| `_` | Scenario / exec (local) variables | `{{_.data}}` | `{{$_.data}}` |
-| `%` | Global variables | `{{%.data}}` | `{{$%.data}}` |
-
-`get_scenario` returns `$` + node **name** (`{{$WebhookTrigger.body}}`, `{{$iterator_0.value}}`). Write that form. Canvas numbers (`{{$2.value}}`) also work. Rare exception: `{{1.data}}` without `$`. Do **not** rewrite `_` or `%`.
-
-Connection field access uses `#connId` (not a node variable). User-file access uses `^`. Neither replaces `$` node refs.
+These are the **only** prefixes, do not mix them (`{{$_.data}}` and `{{$%.data}}` are wrong):
 
 | Prefix | Description |
 |---|---|
@@ -53,7 +43,7 @@ Use parentheses `()` to group sub-expressions for logical and mathematical isola
 ### Comparison (return `bool`)
 | Operator     | Description           | Argument types           |
 |--------------|-----------------------|--------------------------|
-| `==` or `=`  | Equal                 | number, string, date     |
+| `=`          | Equal. Write one `=`: `==` runs, but the editor splits it into two blocks, and `= =` hangs the run | number, string, date     |
 | `!=`         | Not equal             | number, string, date     |
 | `>`          | Greater than          | number, string, date     |
 | `>=`         | Greater or equal      | number, string, date     |
@@ -73,6 +63,8 @@ String comparisons are lexicographic and **case-sensitive**: comparison is chara
 |----------|-----------------|--------------|
 | `and`    | Logical AND     | (bool, bool) |
 | `or`     | Logical OR      | (bool, bool) |
+
+After `and` / `or` never write a bare `not(...)`: everything to the left of it is ignored. Use `!=`, or wrap it: `{{ $A.x > 0 and (not(empty($A.y))) }}`.
 ---
 ## Functions
 
@@ -80,13 +72,26 @@ IMPORTANT — case sensitivity: every function and operator name below is **came
 
 Never invent an operator or function name. If the needed operation is not listed in this reference, use another documented composition or a JavaScript node.
 
+### Empty and mistyped values
+
+A missing path is `null`, and most functions and `>` / `<` stop the run on `null` (`incorrect argument type`): `split`, `startsWith`, `contains`, `toLower`, `length`, `parseDate`. Put a default inside: `{{ toLower(ifEmpty($A.name; "")) }}`.
+
+- `if` computes only the chosen value, so `{{ if(empty($A.d); "no date"; parseDate($A.d; "DD.MM.YYYY")) }}` is safe. `and` / `or` compute both sides, a guard next to the call does not help there.
+- Do not wrap the whole condition of `if` in parentheses: `if((A); x; y)` fails with `incorrect arguments number`, `if(A; x; y)` works.
+- `"a" + null` gives `anull`.
+- `parseNumber` stops the run on text that is not a number. Let only numbers through with an edge condition: `{{ matchesPattern(ifEmpty($A.sum; "-"); "^-?[0-9]+([.][0-9]+)?\\z") }}`.
+- **`$` inside a quoted text breaks the expression when a node reference follows it** (`can not parse data access with prefix $`). In a regular expression end the pattern with `\\z` instead of `$` (two backslashes in the expression, in general every backslash is doubled).
+- **A value that may come as a number or as text** (`1000.01`, `"1 000,50"`, nothing): `{{ parseNumber(replace(replace(ifEmpty($A.sum; 0); " "; ""); ","; "."); ".") }}`, a non-breaking space needs one more `replace`. If it can also be junk, check the same `replace(...)` with `matchesPattern` inside an `if` first. Do not turn it into text with `+ ""`, that cuts the fraction. Comparing text with a number (`"1500" > 1000`) stops the run.
+- A fraction loses its tail in text: `"total " + 12.5` gives `total 12`, `total {{$A.sum}}` prints `12.500000`. Use `formatNumber(x; 2; "."; ",")`.
+- Quotes inside an expression stay plain even when the field itself holds JSON text: `{"day": "{{ formatDate(now; "YYYY-MM-DD") }}"}` works, `{{ formatDate(now; \"YYYY\") }}` inside that text is not parsed.
+
 ### Arithmetic
 | Function | Arguments | Returns |
 |---|---|---|
 | `ceil(x)` | number | number — rounds up |
 | `floor(x)` | number | number — rounds down |
-| `round(x)` | number | number — rounds to nearest |
-| `parseNumber(str; decimalSep)` | string, string | number — parses number from string using a custom decimal separator |
+| `round(x)` | number | number — rounds to a whole number, one argument only. Two digits: `round(x * 100) / 100` |
+| `parseNumber(str; decimalSep)` | string, string | number — the separator is **required**. `1 200,50`: `parseNumber(replace(x; " "; ""); ",")` |
 | `formatNumber(num; precision[; decimalSep[; thousandsSep]])` | number, number[, string, string] | string — formats number. Default separators: decimal=`,`, thousands=`.`. Decimal and thousands separators must differ |
 ### Arrays
 | Function | Arguments | Returns |
@@ -109,9 +114,9 @@ Never invent an operator or function name. If the needed operation is not listed
 ### Control flow
 | Function | Arguments | Returns |
 |---|---|---|
-| `if(cond; thenVal; elseVal)` | bool, any, any | any |
+| `if(cond; thenVal; elseVal)` | bool, any, any | any. The condition without outer parentheses |
 | `ifEmpty(val; default)` | any, any | any — returns default if val is empty |
-| `switch(val; case1; result1; ...[; default])` | any, (any, any)+, [any] | any — matches val against cases; optional trailing default |
+| `switch(val; case1; result1; ...[; default])` | any, (any, any)+, [any] | any — matches val against cases; optional trailing default. Fails with a bare `system error` when no case matches and the default equals `val`: write `ifEmpty(switch(val; case1; result1); val)` instead of `switch(val; case1; result1; val)` |
 ### Boolean / logic
 | Function | Arguments | Returns |
 |---|---|---|
@@ -127,11 +132,11 @@ Never invent an operator or function name. If the needed operation is not listed
 | `matchesPattern(str; regex)` | string, string | bool — regexp match |
 | `toLower(str)` | string | string |
 | `toUpper(str)` | string | string |
-| `replace(str; old; new)` | string, string, string | string — replaces all occurrences |
+| `replace(str; old; new)` | string, string, string | string — replaces all occurrences of plain text, no regular expressions |
 | `trim(str)` | string | string — strips leading and trailing whitespace |
 | `substring(str; start; end)` | string, number, number | string — unicode-aware slice from start (exclusive) to end (inclusive) |
 | `indexOf(str; substr)` | string, string | number — unicode character position, or -1 if not found |
-| `split(str; sep)` | string, string | array of string — each substring is trimmed; empty substrings are dropped |
+| `split(str; sep)` | string, string | array of string — each substring is trimmed, empty substrings are kept |
 | `encodeURL(str)` | string | string — URL query encode |
 | `decodeURL(str)` | string | string — URL query decode |
 | `escapeMarkdown(str)` | string | string — escapes Markdown special characters |
@@ -157,12 +162,21 @@ Date values are accepted in RFC3339 format or as a unix timestamp (number).
 | `setHour(date; n)` | date, number | date — sets hour to n |
 | `setDay(date; n\|weekday)` | date, number or string (e.g. `"Monday"`) | date — sets day of week. n in 1-7 stays within the current Sun-Sat week (1=Sun … 7=Sat); values outside roll into the previous/next week |
 | `formatDate(date; format[; timezone])` | date, string, string | string — formats date using gostradamus pattern |
-| `parseDate(str; format[; timezone])` | string, string, string | date — parses date string. If first arg is a number/timestamp, format is not required |
+| `parseDate(str; format[; timezone])` | string, string, string | date — parses date string. If first arg is a number/timestamp, format is not required. **The timezone argument has no effect**, the text is always read as UTC. An empty string stops the run |
+
+**Time left until a local deadline.** Bring `now` to the same local clock first, otherwise the result is off by the zone difference:
+
+```text
+{{ round((parseDate($A.due; "DD.MM.YYYY") - parseDate(formatDate(now; "DD.MM.YYYY"; "Europe/Berlin"); "DD.MM.YYYY")) / 86400000) }}   days
+{{ round((parseDate($A.at; "DD.MM.YYYY HH:mm") - parseDate(formatDate(now; "DD.MM.YYYY HH:mm"; "Europe/Berlin"); "DD.MM.YYYY HH:mm")) / 3600000) }}   hours
+```
 ### Data access
 | Function | Arguments | Returns |
 |---|---|---|
-| `get(obj; path)` | object\|array, string | any — extracts value by gjson path |
-| `getGlobalVar(key)` | string | any — gets global variable by key |
+| `get(obj; path)` | object\|array, string | any — extracts value by gjson path. First match in a list: `get(list; "#(city==\"Berlin\")")`, all matches: `"#(price>10)#"`, a row of a table by column number: `"#(0==\"1043\")"` |
+| `getGlobalVar(key)` | string | any — gets global variable by key. Stops the run with `record not found` if it does not exist yet, `{{ %.key }}` gives `null` instead |
+
+`length(get(list; "#(...)#"))` counts characters. Put the selection into `set_variables` first, then take `length` of that.
 ### Agent / MCP input (context-restricted)
 | Function | Arguments | Returns |
 |---|---|---|
@@ -179,7 +193,7 @@ Caveat: responses are non-deterministic — verify outputs before relying on the
 ---
 ## Routes & filters
 - A route's Condition must evaluate to a boolean (`true`/`false`). If `true`, execution continues through that route; if `false`, it does not.
-- A **fallback route** fires only when none of the node's outgoing routes evaluate to `true`.
+- All routes with a `true` condition fire. A **fallback route** fires only when none of them did, and a route without a condition always counts as `true`.
 - To debug a filter, copy the same expression into a Set Variables node in a neighboring branch — its output shows the input values and the final `true`/`false` result.
 ---
 When you are using concatenation of strings inside function arguments you must use + operator. For example: {{ $1.`body`.`id` + "_" + $1.`body`.`name` }}

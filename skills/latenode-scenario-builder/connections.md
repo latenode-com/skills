@@ -83,12 +83,13 @@ Applies to `create_scenario`, `patch_scenario` (`addNode`, `replaceNode`, `updat
 "Authorization": "Bearer {{#<CONNECTION_ID>.access_token}}"
 ```
 
+- The field depends on the connection type: `access_token` for OAuth and most bots, `api_key` for services with a key. `{{#<CONNECTION_ID>}}` without a field gives the whole connection as a JSON string.
 - The auth prefix depends on the service: Google and amoCRM use `Bearer`, Yandex uses `OAuth`. Check the service's API docs.
 - For JS nodes, see **[JS Code Node](js_code_node.md)** → CONNECTION.
 
 **`{{connection...}}` does not work anywhere.** In a connection field it is rejected at build time. In a text field (`{{connection.<CONNECTION_ID>.access_token}}`) `patch_scenario` accepts it, but the node fails at run time with `Unexpected symbol: c`.
 
-**Error signal.** A wrong value in a connection field makes `create_scenario` / `patch_scenario` return only the uninformative `Unknown error while executing tool`, and the whole patch is not applied. When you see that error on a node with a connection, check the connection value first.
+**Error signal.** A template in a connection field makes `create_scenario` / `patch_scenario` return only the uninformative `Unknown error while executing tool`, and nothing is saved. A bare ID that does not exist is **accepted** and fails only at run time with `Connection not found`, so take the ID from `search_connections`.
 
 ## Searching connections: `search_connections`
 

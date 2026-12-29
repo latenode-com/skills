@@ -13,6 +13,22 @@ Choose the right mode before calling tools:
 | Build / edit / test / activate an automation graph | Scenario tools below (`create_scenario`, `patch_scenario`, `update_scenario`, `release_scenario`, …) |
 | Test one node **inside** an existing scenario | `run_node_once` |
 
+## Traps that fail silently
+
+These cost the most time because nothing looks broken. Check the list before you build and again before you say "done".
+
+| Trap | What to do |
+|---|---|
+| `success` only means that no node threw. The wrong branch, an empty field or an uncalled agent tool is still `success` | Read `executedNodesCount` and the real `nodeOutputs` for every branch you built |
+| `run_scenario_once` and `run_node_once` without `version` run version 9 once the scenario has 10 or more versions | Always pass the version you just saved |
+| `run_node_once` does not see upstream outputs, every `{{$Other...}}` is `null` | Test a chain with `run_scenario_once` |
+| A wrong path gives `null`, not an error. In JS source the same accessor gives the string `"null"` | Copy paths from a real output |
+| `addNode`, `replaceNode` and `update_scenario` can move `{{$Node...}}` in **other** nodes to a neighbour | `get_scenario` after the call, compare every template, repair (see `patch_scenario`) |
+| `update_scenario` without `nodes` empties the scenario | Always send the full node list |
+| Any `{{...}}` in any text field is an expression, also inside an AI prompt or a string in JS code | Write placeholders as `[name]`; in JS build braces as `"{" + "{"` |
+| An HTTP response 4xx/5xx is a **successful** node | Branch on `{{ $Http.status < 300 }}` |
+| Text placed into hand-written JSON as `"{{$A.text}}"` is not escaped, a quote or a line break makes the JSON invalid | For text `{"q": {{ jsonStringify(ifEmpty($A.text; "")) }}}`, without quotes around it (without `ifEmpty` a missing field becomes the text `"null"`). Objects, arrays and numbers go in directly, `{"items": {{$A.items}}}`: `jsonStringify` would turn them into text and cut the fraction |
+
 ---
 
 # MCP Tools Reference
@@ -50,16 +66,8 @@ Creates a new scenario with the given name, description, and nodes.
 
 Example: `[Weekly lead digest](https://app.latenode.com/scenarios/<scenarioId>)`
 
-Send this link **twice**:
-1. Right after a successful `create_scenario`.
-2. Again when setup is finished (last `patch_scenario` / `update_scenario` / successful test), so the user can open the completed canvas.
+Send this link right after a successful `create_scenario` and again when setup is finished.
 
-Do not paste a bare URL as the only form. Do not use generic labels like "open scenario" — use the real name.
-
-**Notes**
-
-- Metadata always saves the provided `name` / `description`.
-- `name` is required in the MCP payload. The platform may also assign a separate display label internally.
 
 **Create scenario flow**
 
@@ -69,11 +77,12 @@ Do not paste a bare URL as the only form. Do not use generic labels like "open s
 3. ⚠️ **Never select or use these nodes**, even if returned by `search_node_types`: `nodul_input`, `nodul_output`, `nodul_form_input`, `nodul_form_output`. They are internal/system nodes and must not appear in any scenario graph.
 4. If no suitable nodes exist for a service, use `webhook` for triggers and `http_request` for actions.
 5. Start the graph with a trigger. Fill node parameters immediately; set optional params only when needed.
-6. For every non-trigger **executable** node, set `prevNodes` to one or more upstream node names. Stickers keep `prevNodes: {}`.
-7. Call `create_scenario`. On success you get `scenarioId`. **In the same chat turn**, send `[<name>](https://app.latenode.com/scenarios/<scenarioId>)` (name is the link text). Send the same hyperlink again when configuration is fully done.
+6. For every non-trigger **executable** node, set `prevNodes` to one or more upstream node names. Stickers keep `prevNodes: {}`. Parameter defaults are **not** filled in through MCP: set every value the node relies on, see **[Data and app nodes](data_and_app_nodes.md)**.
+7. Call `create_scenario` and send the link in the same chat turn.
 8. Test with `run_scenario_once`. For webhook triggers use `async: true`, then HTTP-request the webhook URL.
-9. If `result` is not `success`, follow **Testing, debugging and troubleshooting**.
-10. When the graph is done, add **one overview sticker** on this same scenario (`addNode` via `patch_scenario` if the graph already exists; otherwise last `create_scenario`). Read **[Stickers](stickers.md)** for the text blocks. After that `addNode`, restore any templates it retargeted (see `patch_scenario` notes). Do not redesign routes because of the note.
+9. Read the outputs, not only `result`: **Testing, debugging and troubleshooting**.
+
+Put **one overview sticker** as the last item of `nodes` in this same `create_scenario` call (**[Stickers](stickers.md)** has the text blocks). Adding it later through `addNode` costs an extra version and can move templates.
 
 **Example**
 
@@ -113,14 +122,16 @@ Replaces an existing scenario by ID. The current node list is discarded and repl
 | `id` | string | yes | Scenario ID to update |
 | `name` | string | no | New scenario name |
 | `description` | string | no | New description |
-| `nodes` | array | no | New node list (same structure as `create_scenario`) |
+| `nodes` | array | schema says no, **treat as required** | New node list (same structure as `create_scenario`) |
 
 **Output:** `scenarioId`.
 
 **Notes**
 
 - Full replacement. **Do not use this for a small edit.** For partial edits use `patch_scenario` (below). `update_scenario` only when you intentionally replace the whole graph.
-- Display names are assigned the same way as in `create_scenario`.
+- **A call with only `name` or `description` deletes every node.** To change the description, take `nodes` from `get_scenario`, send them back unchanged in the same call, then compare the templates with what you sent.
+- **Keep the existing nodes in the same order and put new ones at the end of `nodes`**, the edges in `prevNodes` decide the flow. A node inserted in the middle of the list moves every reference to the nodes after it by one (`{{$C.c}}` becomes `{{$D.c}}`), in parameters and in conditions, without an error.
+- It is also the only call that accepts **Ignore errors** (see **Errors, retry and polling**).
 - **Dangling templates after a delete (mandatory).** If you remove a node (via `removeNode` or by omitting it from `update_scenario`), search **every remaining node** — parameters, Gmail `body` / `attachments`, HTTP fields, JS source `data["{{...}}"]`, conditions — for templates that pointed at it. Rewrite each hit to the live producer using that node's **name** (as `get_scenario` shows). Do not guess from `nodes[]` order.
 
 ### `patch_scenario`
@@ -152,11 +163,13 @@ Applies an ordered batch of targeted partial updates. **Prefer this** whenever y
 **Notes**
 
 - Ops apply in array order.
-- `prevNodes` keys are node **names**. In templates (`parameters`, `condition`) write `$` + node **name** + path, as `get_scenario` returns it (`{{$VarsA.plain_text}}`). Canvas numbers (`{{$2.plain_text}}`) also work. Leave `_` and `%` unchanged.
-- After `removeNode`, rewrite remaining templates that pointed at the removed node to the live producer (use that node's name).
-- `updateNodeParameters` changes only the keys you send on that node. A filter condition or sticker text patch leaves every other template as it was.
-- `addNode` and `replaceNode` can retarget templates that already named the right producer. `{{$HttpGet.body.args.lane}}` may come back as `{{$4.lane}}`, or as another node (a sticker, a route, a neighbor). After either op, `get_scenario` and write those parameters back with `$` + the producer that node should read. The shifted path is not the design. One restore is enough — do not keep repatching a graph that already reads the right names.
-- Stickers: `addNode` / `updateNodeParameters` / `removeNode`. Do not resend the whole graph to add a note. The sticker `addNode` is one of the ops that can retarget other templates; restore them before you finish.
+- `prevNodes` keys are node **names**. Template form: see **TEMPLATE SYNTAX**.
+- `updateNodeParameters` changes only the keys you send on that node and never touches templates elsewhere. It works on a node nested in an agent (use the tool's own name) and it **rejects** (`Unknown parameter key`):
+  - `tools` on `ai_agent`: use `replaceNode` with the agent's full parameters and full `tools` array;
+  - a new `@CustomParams` key on `js_code`: use `replaceNode` with the code and all values;
+  - keys that exist only after `get_dynamic_node_parameters` (table columns), until you have called it for this node type with the same selection.
+- **Reference shift.** Once a node has been inserted into the middle of the graph, every later `addNode` / `replaceNode` can move templates **and edge conditions** of other nodes to a neighbour (`{{$D.d}}` becomes `{{$E.d}}` or `{{$8.d}}`) with no error. So: put all planned additions into one patch, then `get_scenario`, compare every `{{$...}}` with your design, and repair parameters with `updateNodeParameters` and conditions with `replaceNodePrevNodes`. Those two ops do not shift anything, one repair is enough.
+- Leave `version` out so that the patch builds on the latest version. A patch on an older version discards everything saved after it, and `newVersion` in the answer can then be wrong.
 
 **Example** — change variables on one node without touching routes:
 
@@ -182,30 +195,20 @@ Applies an ordered batch of targeted partial updates. **Prefer this** whenever y
 
 Returns the full definition of a scenario by ID.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `id` | string | yes | Scenario ID (valid 24-character ObjectID, e.g. `<scenarioId>`) |
-| `version` | number | no | Specific version. Defaults to latest |
+**Input:** `id`, optional `version` (number, defaults to latest).
 
 **Output:** `name`, `description`, `nodes` (full list with parameters and connections).
 
 **Notes**
 
-- Node templates in this response use `$` + node **name** (`{{$VarsA.plain_text}}`). Write that form in `create_scenario` / `patch_scenario` / `update_scenario`. `_` and `%` stay `_` and `%`.
-- `prevNodes` keys are names and are safe to reuse.
+- Node templates in this response use `$` + node **name** (`{{$VarsA.plain_text}}`). `prevNodes` keys are names and are safe to reuse.
+- A field with several selected values comes back with only the first one (for example `updates` of the Telegram trigger). Do not conclude that the others are off, and do not send that field back.
 
 ### `activate_scenario`
 
 Activates or deactivates a scenario.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `id` | string | yes | Scenario ID |
-| `activate` | boolean | yes | `true` to activate, `false` to deactivate |
+**Input:** `id`, `activate` (`true` to activate, `false` to deactivate).
 
 **Output:** `status` — `activated` or `deactivated`.
 
@@ -215,19 +218,11 @@ See **Activating the scenario** for when to call this and how to warn the user.
 
 Releases a scenario **version** to production. This is the deploy step, not the on/off switch.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `scenarioId` | string | yes | Scenario to release |
-| `version` | string | yes | Version to ship (e.g. `newVersion` from `patch_scenario`) |
+**Input:** `scenarioId`, `version` (string, the version you tested).
 
 **Output:** `status` — `released`.
 
-**Notes**
-
-- Distinct from `activate_scenario`. `release_scenario` **deploys** a version; `activate_scenario` **turns** the production scenario **on or off**.
-- Schedule/cron and the webhook **prod** URL need both: release the version, then `activate_scenario` with `activate: true`. A green **dev** `run_scenario_once` does not put that graph on prod.
+- A green **dev** `run_scenario_once` does not put that graph on prod. See **Activating the scenario**.
 
 ---
 
@@ -262,12 +257,7 @@ First search with `query`, select an app from `apps`, then call again with `app`
 
 Returns additional parameters that become available once initial parameters are set (e.g. sheet list after a spreadsheet is selected). See **[Dynamic Parameters](dynamic_params.md)**.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `nodeTypeAlias` | string | yes | Node type identifier |
-| `currentParameters` | object | yes | Parameter values already set on the node |
+**Input:** `nodeTypeAlias`, `currentParameters` (all values already set on the node).
 
 **Output:** array of additional parameter descriptors (same shape as `params` from `search_node_types`).
 
@@ -275,11 +265,7 @@ Returns additional parameters that become available once initial parameters are 
 
 Searches the current user's saved connections by type alias. See **[Connections](connections.md)**.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `connectionTypeAlias` | string[] | yes | One or more connection type aliases |
+**Input:** `connectionTypeAlias`, an array of aliases.
 
 **Output:** array of connection objects with `id`, `title`, `typeAlias`, and `lastModifiedAt`.
 
@@ -287,13 +273,7 @@ Searches the current user's saved connections by type alias. See **[Connections]
 
 Creates a new connection. For OAuth services, returns a `url`. **Immediately post that URL in chat** as a clickable link, then wait until the user confirms authorization is done. See **[Connections](connections.md)**.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `typeAlias` | string | yes | Connection type alias |
-| `title` | string | yes | Display name |
-| `parameters` | object | no | Connection parameters (e.g. API keys for non-OAuth) |
+**Input:** `typeAlias`, `title`, optional `parameters` (for example API keys for non-OAuth).
 
 **Output:** `connectionId`, optional `url` (when the client does not support elicitation).
 
@@ -301,9 +281,7 @@ Creates a new connection. For OAuth services, returns a `url`. **Immediately pos
 
 Starts reauthentication for an existing connection.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `connectionId` | string | yes | Existing connection ID |
+**Input:** `connectionId`.
 
 **Output:** optional `url`. **Immediately post that URL in chat** as a clickable link and wait until the user confirms authorization is done.
 
@@ -320,7 +298,7 @@ Runs a scenario once and returns the execution result.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `scenarioId` | string | yes | Scenario to run |
-| `version` | string | no | Specific version. Defaults to latest |
+| `version` | string | **always send it** | Without it the scenario runs version 9 when there are 10 or more versions, not the latest |
 | `async` | boolean | no | If `true`, returns only `executionId`. Default: `false` |
 
 **Output:** `executionId`, `result` (`new` / `waiting` / `success` / `error` / `in_process` / `cancel`), optional `error`.
@@ -341,14 +319,14 @@ Runs a single node **inside a scenario** and returns its output. Useful for test
 |---|---|---|---|
 | `scenarioId` | string | yes | Scenario containing the node |
 | `nodeName` | string | yes | Name of the node to run |
-| `version` | number | no | Scenario version. Defaults to latest |
+| `version` | number | **always send it** | Same problem as in `run_scenario_once` |
 | `async` | boolean | no | If `true`, returns only `executionId`. Default: `false` |
 | `overrideParameters` | object | no | Parameter overrides for this run only |
 | `compactOutput` | boolean | no | If `true`, returns only the first **100 bytes** of output. **Default: `true`** — set `false` when you need the full output |
 
 **Output:** `executionId`, `result`, `output` (truncated when `compactOutput` is true), optional `error`.
 
-The live schema does not accept a `nodes` argument. `overrideParameters` exists in the schema, but confirm the current server-side structure before relying on it.
+Use it for a node with literal values. Upstream outputs are **not** available, even right after a full run: a template that reads another node resolves to `null`. The live schema does not accept a `nodes` argument. The format of `overrideParameters` is not documented and the obvious shapes are rejected, change the parameter with `patch_scenario` instead.
 
 ### `run_action_node_once`
 
@@ -356,30 +334,13 @@ Runs a single **action** with no scenario you built.
 
 **Full workflow, auth rules, limits, and examples:** **[Run a single action](run_action_node_once.md)**.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `nodeTypeAlias` | string | yes | From `search_node_types` |
-| `parameters` | object | no | Action parameters; required node fields are still validated |
-| `session` | string | no | Session used when parameters reference previous one-off runs. Default: `default` |
-| `async` | boolean | no | Return only `executionId` when true. Default: `false` |
-| `compactOutput` | boolean | no | Truncate each output array to five items. Default: `true` |
-
-**Output:** `executionId`, optional `result`, `output`, and `error`.
-
-Distinct from `run_node_once` (no `scenarioId`). Helper scenario is hidden from the Scenarios list. Cancelled after 100 seconds. Do not promise that the run appears in the user's normal scenario History or Statistics.
+Distinct from `run_node_once` (no `scenarioId`). Cancelled after 100 seconds.
 
 ### `get_execution`
 
 Returns status and node outputs of an execution by ID. Use to poll after `async: true` runs, or to inspect outputs.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `executionId` | string | yes | Execution ID |
-| `nodeOutputsByName` | string[] | no | Node names whose outputs to include |
+**Input:** `executionId`, optional `nodeOutputsByName` (array of node names).
 
 **Output:** `status` (`success` / `error` / `in_process` / `cancel`), optional `error`, `executedNodesCount` (map of node name to execution count), and `nodeOutputs` (map of node name to output string, only for names requested in `nodeOutputsByName`).
 
@@ -387,16 +348,7 @@ Returns status and node outputs of an execution by ID. Use to poll after `async:
 
 Returns execution history for a scenario with optional filters.
 
-**Input**
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `scenarioId` | string | yes | Scenario ID |
-| `limit` | number | no | Max executions. Default: 10 |
-| `filters.statuses` | string[] | no | `new`, `waiting`, `success`, `error`, `in_process`, `cancel` |
-| `filters.from` / `filters.to` | string | no | ISO 8601 datetimes |
-| `filters.versions` | string[] | no | Scenario versions |
-| `filters.environment` | string | no | `dev` or `prod` |
+**Input:** `scenarioId`, optional `limit` (default 10) and `filters`: `statuses`, `from` / `to` (ISO 8601), `versions`, `environment` (`dev` or `prod`).
 
 **Output per row:** `id`, `status`, `startedAt`, `durationInSec`, `version`, `environment`.
 
@@ -421,7 +373,7 @@ Example nested filter:
 - Triggers normally emit **one event per execution**, not one array containing all events. If 100 trigger events arrive, expect 100 executions. Use an Iterator only when a single node output actually contains a collection that must be processed item-by-item.
 - System triggers:
   - `run_once` — manual execution. Default to this when the user does not specify or imply a trigger.
-  - `schedule` — interval or cron. The UI may normalize a 5-field cron by prepending `0` seconds; that is equivalent, not an error to “fix”.
+  - `schedule` — `schedule_cron` has **six** fields, seconds first: `0 0 9 * * 1-5` is 09:00 on weekdays, `0 */15 * * * *` is every 15 minutes. Five fields are rejected (`wrong cron expression`). `schedule_timezone` is an IANA name (`Europe/Berlin`). `run_scenario_once` runs the graph immediately.
   - `webhook` — external HTTP entry point.
 - A downstream node may reference any **upstream** node directly; no intermediate Set Variables node is required merely to relay data.
 
@@ -432,38 +384,13 @@ Before adding each node, answer:
 
 If a node uses another node's data, there must be a direct or transitive `prevNodes` path between them. A node that must merely run later still needs a `prevNodes` dependency to enforce order.
 
+Limits: up to 1000 node executions and 30 minutes per run (a loop over 500 items with two nodes inside already hits the first one), JavaScript up to 2 minutes, a webhook caller is held for up to 100 seconds, one MCP request up to about 100 KB (`413` above that).
+
 # TEMPLATE SYNTAX
 
 Values may contain templates wrapped in `"{{ ... }}"`.
 
 ### Accessing values from previous nodes
-
-Example graph:
-
-```json
-{
-  "name": "Echo scenario",
-  "nodes": [
-    {
-      "name": "WebhookTrigger",
-      "typeAlias": "webhook",
-      "parameters": {
-        "path": "test-path"
-      }
-    },
-    {
-      "name": "WebhookResponse",
-      "typeAlias": "respond_to_webhook",
-      "parameters": {
-        "body": ""
-      },
-      "prevNodes": {
-        "WebhookTrigger": {}
-      }
-    }
-  ]
-}
-```
 
 Syntax — **exactly three prefixes**. They are written differently; do not mix them.
 
@@ -475,31 +402,18 @@ Syntax — **exactly three prefixes**. They are written differently; do not mix 
 
 Rare exception: `{{1.data}}` without `$` (same as `$1`, node output only). Never invent a fourth prefix.
 
-`get_scenario` returns node templates as `$` + **node name** (`{{$VarsA.plain_text}}`, `{{$iterator_0.value}}`). Write that form in `create_scenario` / `update_scenario` / `patch_scenario`. Canvas numbers (`{{$2.plain_text}}`) also work. Leave `_` and `%` as `_` and `%`.
+`get_scenario` returns node templates as `$` + **node name** (`{{$VarsA.plain_text}}`, `{{$iterator_0.value}}`). Write that form everywhere. Canvas numbers (`{{$2.plain_text}}`) also work. `prevNodes` keys (and Iterator `parameters.nodes`) are node **names** without `$`.
 
-`prevNodes` keys (and Iterator `parameters.nodes`) are node **names** without `$`.
-
-- **After any node is deleted or replaced:** search remaining nodes for templates that pointed at it. Rewrite each hit to the live producer using that node's **name** (as `get_scenario` shows). Do not guess from `nodes[]` order.
-- Node names are structural identifiers for `prevNodes` and special fields such as Iterator `parameters.nodes`.
-- **Binary files:** the template must end with `content`, `extension`, or `filename` (usually `content`). Typical: `{{$image_0.body.file.content}}`. Do not pass a parent object (`file`, `fileInfo`, …). `fileInfo` is only a middle segment on some nodes (e.g. Image Generation), not a global path. In a **JavaScript** node, never put file content in `@CustomParams` — hardcode `data["{{$image_0.result.fileInfo.content}}"]` (or that node's real `...content` path) in the source. See **[Working with Files](working_with_files.md)**.
-
-Example body:
-
-```json
-{
-  "body": "{{$WebhookTrigger.body.output_key}}"
-}
-```
+- **Node names:** letters, digits and `_`. A name with a dot such as `1. Input` breaks every template that reads it (`Unexpected symbol`).
+- **Array element:** `{{$N.items.[0].name}}`, with a dot before the bracket. `{{$N.items[0].name}}` gives `null` without an error.
+- **`set_variables` parses its values as JSON:** `42` becomes a number, `true` a boolean, `{"a":1}` an object, a quoted text loses its quotes, `0045` stays text. A boolean is compared without quotes: `{{ $V.flag = true }}`.
+- **Binary files:** the template must end with `content`, `extension`, or `filename` (usually `content`). Typical: `{{$image_0.body.file.content}}`. Do not pass a parent object (`file`, `fileInfo`, …), except a file uploaded to a webhook by a form. JavaScript has its own rule. See **[Working with Files](working_with_files.md)**.
 
 For operators and functions inside templates, see **[Operators and functions](operators.md)**.
 
 ## Verify paths from real output
 
-Never assume an output path solely from a parameter description or another integration's shape. Run the upstream node first (`run_node_once` with `compactOutput: false`, or inspect it via `get_execution`) and copy the path from the actual output.
-
-If a template resolves to `null`, check these two causes first:
-1. the upstream node has not successfully run yet;
-2. the path is wrong.
+Never assume an output path solely from a parameter description or another integration's shape. Run the scenario up to that node (`run_scenario_once`, then `get_execution` with `nodeOutputsByName`) and copy the path from the actual output. If a template resolves to `null`, either the path is wrong or the upstream node did not run in this execution.
 
 Payloads are often wrapped in fields such as `data`, `result`, or `body`; include the wrapper shown in the real output.
 
@@ -510,7 +424,13 @@ Payloads are often wrapped in fields such as `data`, `result`, or `body`; includ
 ## Understanding `prevNodes`
 
 A scenario is a Directed Acyclic Graph (DAG). Edges live in each node's `prevNodes` map.
-For each edge you may set a `condition`. With no condition, the edge always runs. One node may appear in many children's `prevNodes`. If no condition matches, the child with `fallback: true` runs.
+For each edge you may set a `condition`. With no condition, the edge always runs. One node may appear in many children's `prevNodes`.
+
+- **Every** edge whose condition is true fires, not only the first one. For "exactly one branch" make the conditions mutually exclusive (`amount > 100` / `amount > 50 and amount <= 100`).
+- The child with `fallback: true` runs only when no other edge of that node fired. An edge **without** a condition next to it always fires, so the fallback never runs.
+- No match and no fallback: that path simply ends, the run is still `success`.
+- A merge node waits for all branches that fired and runs once. Fields of a branch that did not run are `null`, so read them with `ifEmpty`.
+- Comparing `null` with a number (`{{ $A.sum > 5 }}` when `sum` is missing) stops the run. Guard with `ifEmpty($A.sum; 0)`.
 
 #### Example
 
@@ -527,11 +447,12 @@ For each edge you may set a `condition`. With no condition, the edge always runs
     },
     {
       "name": "GetValuesInSheet",
-      "typeAlias": "__pd_google_sheets_get_values",
+      "typeAlias": "__pd_google_workspace_drive_actions_sheets_v4_values_get_cells_all",
       "parameters": {
         "access_token": "<CONNECTION_ID>",
-        "sheetId": "1YjtKgsUAxuTFhRmNxFHr9_U8qDWIa3v2KSj0lC5WPuw",
-        "sheetName": "Sheet1"
+        "drive_id": "my_drive",
+        "drive_item_id": "<SPREADSHEET_ID>",
+        "worksheet_name": "Sheet1"
       },
       "prevNodes": {
         "WebhookTrigger": {
@@ -541,11 +462,12 @@ For each edge you may set a `condition`. With no condition, the edge always runs
     },
     {
       "name": "GetAnotherValuesInSheet",
-      "typeAlias": "__pd_google_sheets_get_values",
+      "typeAlias": "__pd_google_workspace_drive_actions_sheets_v4_values_get_cells_all",
       "parameters": {
         "access_token": "<CONNECTION_ID>",
-        "sheetId": "1YjtKgsUAxuTFhRmNxFHr9_U8qDWIa3v2KSj0lC5WPuw",
-        "sheetName": "Sheet1"
+        "drive_id": "my_drive",
+        "drive_item_id": "<SPREADSHEET_ID>",
+        "worksheet_name": "Sheet1"
       },
       "prevNodes": {
         "WebhookTrigger": {
@@ -557,6 +479,7 @@ For each edge you may set a `condition`. With no condition, the edge always runs
       "name": "WebhookResponseFallback",
       "typeAlias": "respond_to_webhook",
       "parameters": {
+        "status": 400,
         "body": "Unknown param"
       },
       "prevNodes": {
@@ -583,34 +506,22 @@ Prefer a simple linear chain unless the logic genuinely requires branching or me
 
 # Webhook
 
-## What Webhook is
-
-Webhook is a trigger node that starts a scenario when an HTTP request hits its URL.
-
-## When to Use Webhook
-
-- An external system pushes data in real time (forms, payments, GitHub, …).
-- You need an instant start, not a schedule.
-- Inter-scenario communication where one scenario triggers another.
-
-## Webhook Types
-
-| Type | Description |
-|---|---|
-| **App-specific webhooks (Instant triggers)** | Built into apps. Labeled "INSTANT". Auto-configured with the app API. |
-| **Custom webhooks** | Generic HTTP endpoints. Accept JSON/form data you define. |
+The `webhook` trigger is a generic HTTP endpoint, one scenario can also call another through it. App triggers labeled "INSTANT" configure their webhook themselves.
 
 ## How to Run and Test Scenario with Custom Webhook
 
 1. Call `run_scenario_once` with `async: true`.
 2. HTTP-request `defaultWebhookURL/<webhook_path>`. Get `defaultWebhookURL` from `search_node_types` for alias `webhook`.
-3. Without a `respond_to_webhook` node, the platform responds with "request accepted".
+3. Read the result with `get_execution` and the `executionId` from step 1.
+
+The production address is the same with `/prod/` instead of `/dev/`, it works after release and activation. One async run accepts **one** request. The next one gets `404 environment not active`, so repeat step 1 for every test payload. Send one payload per branch, plus one with the optional fields missing.
 
 ## Webhook node output
 
-- **body** — request body (string if textual).
+- **body** — request body, see the content types below.
 - **headers** — request headers.
 - **query** — query parameters.
+- A JSON body arrives parsed (`body.field`) only with `Content-Type: application/json`. With `text/plain` it is a base64 string, without the header `curl -d` sends a form and the whole JSON becomes a field name. Tell the user which header the caller must send. A file sent by a form is the whole object `{{$Hook.body.file}}`, see **[Working with Files](working_with_files.md)**.
 - **Security:** `body`, `headers`, and `query` come from an untrusted external caller. If any of these values feed into an `ai_agent` node's `user_prompt` or a tool parameter, see [AI Agent — Untrusted input into `user_prompt`](ai_agent_node.md#untrusted-input-into-user_prompt).
 
 ## What you should know
@@ -624,27 +535,30 @@ Webhook is a trigger node that starts a scenario when an HTTP request hits its U
 - **Without `respond_to_webhook`:** the platform responds HTTP 200 immediately after accepting the request, then continues the scenario asynchronously. Use this when the caller does not need the final result.
 - **With `respond_to_webhook`:** the HTTP request stays open until that node executes. Use this when the caller must receive the processed result, custom status, headers, body, or file.
 
-Typical patterns:
-- Async: `webhook` → processing → external notification (no response node).
-- Sync: `webhook` → processing → `respond_to_webhook`.
-- Conditional sync: `webhook` → conditioned branches → a response node on every expected terminal branch.
+- Conditional sync: `webhook` → conditioned branches → a response node on every expected terminal branch. A branch without one answers `200 request accepted`.
+- The scenario goes on after the response node, so slow work can follow the answer.
+- If a node throws before the response, the caller gets `417` with the internal error text. Optional fields therefore need `ifEmpty` before any function, and a bad request needs its own branch with a clear message.
 
 Use `respond_to_webhook` only in a graph started by a `webhook` trigger.
 
 ---
 
-## Retry and polling logic
+## Errors, retry and polling
 
-Every action node exposes two independent retry groups in its parameter schema (via `params` from `search_node_types`; set them like any other parameter through `create_scenario` / `patch_scenario` / `update_scenario`):
+By default a node that throws stops the whole run, also inside a loop or an agent tool.
 
-- **Retry on error** (`__$$internal__retry_on_error`, `__$$internal__retry_on_error_numbers`, `__$$internal__retry_on_error_delay`, `__$$internal__retry_on_error_regexp`): re-runs on upstream API errors (5xx, timeout, 429, …). Default: 2 attempts, 3s delay, any error.
-- **Retry on wrong response / polling** (`__$$internal__retry_on_wrong_response`, `__$$internal__retry_on_wrong_response_numbers`, `__$$internal__retry_on_wrong_response_delay`, `__$$internal__retry_on_wrong_response_regexp`): re-runs when HTTP 200 arrives but the payload is not ready (e.g. `status: "queued"`). Regexp holds trigger words — while any match, the node restarts; when none match, it succeeds. Typical: 5–10 attempts, 20–30s delay, regexp `.*(queued|processing|in_progress).*`.
+Every action node accepts two independent retry groups. `search_node_types` does **not** list these keys, write them exactly as here (through `create_scenario` / `patch_scenario` / `update_scenario`):
+
+- **Retry on error** (`__$$internal__retry_on_error`, `__$$internal__retry_on_error_numbers`, `__$$internal__retry_on_error_delay`, `__$$internal__retry_on_error_regexp`): re-runs a node that **threw** (host unavailable, timeout, app node error). The number counts repeats after the first attempt. It does **not** react to an HTTP Request answer with 429 or 500, because that node succeeded.
+- **Retry on wrong response / polling** (`__$$internal__retry_on_wrong_response`, `__$$internal__retry_on_wrong_response_numbers`, `__$$internal__retry_on_wrong_response_delay`, `__$$internal__retry_on_wrong_response_regexp`): re-runs when HTTP 200 arrives but the payload is not ready (e.g. `status: "queued"`). Regexp holds trigger words — while any match, the node restarts; when none match, it succeeds. Typical: 5–10 attempts, 20–30s delay, regexp `.*(queued|processing|in_progress).*`. The number counts repeats after the first attempt here too. For HTTP status codes of the HTTP Request node use `.*"status":\s*(429|5\d\d).*`.
 
 Both use Go RE2 (`\d`, `\s`, `\w`, `|`, `()`; no lookaheads). Wrap patterns with `.*` unless you need a full-string match.
 
-There is no loop/wait/IF construct for polling — always use these built-in retry parameters.
+When the attempts run out in the second group, the node still **succeeds** and passes on the unready answer. Put a condition on the edge after it (`{{ $Req.status < 300 }}`, `{{ $Job.body.status = "completed" }}`) and a `fallback` branch for the failure.
 
-Retry fields may be omitted from a compact/default parameter response. Re-query the node type and inspect its complete `params` schema before configuring retry keys; never invent them from memory.
+There is no loop construct for polling, use these parameters. For a fixed pause there is the `wait` node.
+
+**Ignore errors** (the run continues, the failed node gives `null`, an agent sees the error text of its tool): the key `"__ignore_error": true` in the node's `parameters`. `create_scenario` and `patch_scenario` reject it (`Unknown parameter key`), `update_scenario` accepts it. So create the scenario first, then send the same full graph once through `update_scenario` with the key added, also for nodes in a loop and for nested agent tools. Later patches keep it. `get_scenario` shows it as `""`, that is normal. The mere presence of the key turns it on, even with `false`; to turn it off, send the graph without the key. In the editor it is a right-click option of the node. After such a node read its fields through `ifEmpty`.
 
 ---
 
@@ -653,16 +567,20 @@ Retry fields may be omitted from a compact/default parameter response. Re-query 
 Before treating a scenario as done, review `nodes` / `prevNodes` (or re-fetch via `get_scenario`):
 
 - Every non-trigger **executable** node has at least one `prevNodes` entry — no orphans. `typeAlias: sticker` is the exception (`prevNodes` stays `{}`).
-- One overview sticker is on this scenario, with the blocks from **[Stickers](stickers.md)** (title, short description, MCP callout, how it works, red box only if there are important notes).
+- One overview sticker is on this scenario, with the blocks from **[Stickers](stickers.md)**.
 - A node that uses another node's data (or must run after it) lists that node in `prevNodes` (directly or transitively).
-- Branches/merges use only `prevNodes` + `condition` — never a fake IF/merge node.
-- No dangling node refs: every `{{$...}}` (and JS `data["{{$...}}"]`) points at a node that still exists. If you deleted a node, you already rewrote downstream templates to the live producer.
-
-Most important after `patch_scenario` / `update_scenario`.
+- Every `{{$...}}` (and JS `data["{{$...}}"]`) points at the node it is meant to read. Most important after `patch_scenario` / `update_scenario`.
+- Every output the user asked for exists in the node they named, under the name they gave.
+- You have seen correct **data** for every branch, for an empty or missing input, and for a failing external call if the task mentions one.
+- Your final message says what was tested with which input, what was not tested, and which cases the result does not cover (for example a weekday schedule and a deadline on Sunday). Do not report an untested part as working.
 
 ---
 
 ## Testing, debugging and troubleshooting executions
+
+### Logic that depends on today's date
+
+Put the current date into its own field, for example `"today": "{{ formatDate(now; \"DD.MM.YYYY\"; \"Europe/Berlin\") }}"` in `set_variables`, and let everything else read that field. For the test replace it with a fixed date (Friday, end of a month), then put the expression back.
 
 ### Triggers that wait for an external event
 
@@ -672,12 +590,24 @@ Some app triggers cannot produce test data until the real service emits an event
 2. Do not repeatedly restart the trigger; that can discard the active waiting session.
 3. Do not test downstream nodes until the trigger has captured a real event and its output shape is known.
 
+### Errors
+
+Errors of the MCP call itself (nothing was saved, or nothing ran):
+
+| Message | Cause |
+|---|---|
+| `Unknown error while executing tool` | a template in a connection field, it takes the bare ID |
+| `Unknown parameter key = ...` | wrong key name, or a key from the `patch_scenario` list above |
+| `cannot unmarshal number/array into Go value of type string` | the schema type is `string`: send `"0.3"`, not `0.3` |
+| `wrong cron expression` | five fields instead of six |
+| `builder not build yet` | a JS node with `import` is still being built, wait 5-10 seconds and run again |
+
 If `result` / `status` is not `success`:
 
 1. Read the `error` field from the tool response first.
 2. Call `get_execution` with the `executionId` and suspect names in `nodeOutputsByName`.
-3. Common causes: empty/malformed required params; stale connection (re-check via `search_connections` or re-authorize); template path that does not exist on the **real** upstream output (verify with `run_node_once` and `compactOutput: false`); downstream expecting a different shape than upstream returned.
-4. Fix via `patch_scenario` (or `update_scenario` only if the whole graph must be replaced), then re-test with `run_node_once` or `run_scenario_once`.
+3. Common causes: empty/malformed required params; stale connection (re-check via `search_connections` or re-authorize); template path that does not exist on the **real** upstream output; a function that received `null` (see **[Operators](operators.md)**); downstream expecting a different shape than upstream returned.
+4. Fix via `patch_scenario` (or `update_scenario` only if the whole graph must be replaced), then re-test with `run_scenario_once` and the new `version`.
 5. For webhook/MCP triggers: a green **dev** test does not mean the **prod** URL is live — see activation below.
 
 ---
@@ -689,7 +619,7 @@ If `result` / `status` is not `success`:
 What this pair does:
 
 - **App trigger** — after release + activate, the platform listens for events.
-- **Webhook / MCP trigger** — the **prod** URL is served for the released + activated version. Dev tests use the **dev** URL from `run_scenario_once` with `async: true`.
+- **Webhook / MCP trigger** — the **prod** URL is served for the released + activated version. Dev tests of a webhook use the **dev** URL from `run_scenario_once` with `async: true`, an MCP trigger answers only on **prod**.
 - **Schedule (cron)** — runs on the schedule only after the version is released to prod **and** the scenario is Active.
 
 When to release / activate:
@@ -745,8 +675,8 @@ If they named a specific account (“my Gmail”, “our HubSpot”), use that a
 
 ## Recommendations and defaults
 
-1. If you need to use any LLM for a simple request — by default use the Plug and Play node `__pd_ai_gpt_router_actions_all_llm_models` (AI GPT Router / All LLM Models); it exposes all providers via OpenRouter. Default model: `deepseek/deepseek-v4-flash`. Don't use "free" models — they are rate limited. For ChatGPT / GPT-5 specifically use `__pd_chatgpt_actions_send_message_to_chatgpt` [Plug and Play]. On that node set `user_prompt` and, when you are choosing them, `system_prompt` and `model`. Leave `temperature`, `frequency_penalty`, `presence_penalty`, `top_p`, `reasoning_effort`, `verbosity`, and `structured_output` unset unless the user asked for that control. Do not send `"0"`, `""`, `{{0}}`, or `{{floor(0)}}` into those fields. If the run still fails on a numeric field, switch that step to AI GPT Router and stop editing the numeric keys. NOTE: the AI Agent node does NOT support DeepSeek — it defaults to `anthropic/claude-sonnet-4.6` (see `ai_agent_node.md`).
-2. If you need to generate an image — by default use `__pd_ai_image_generation_router_actions_all_image_generation_models` (AI Image Generation Router, all models switchable) [Plug and Play]. For a wider model selection via OpenRouter (Nano Banana, GPT, Flux and more) use `__pd_ai_gpt_router_actions_all_image_generation_models` (AI GPT Router / All Image Generation Models) [Plug and Play]. For maximum quality use `__pd_openai_image_generation_actions_generate_image_new` (GPT Image 2.0) [Plug and Play]. If you need to generate a video — use `__pd_ai_gpt_router_actions_all_video_generation_models` (AI GPT Router / All Video Generation Models) [Plug and Play]; first generate the video prompt itself via an LLM node rather than passing raw user input directly into the generator, and since video generation is asynchronous, always follow it with `__pd_ai_gpt_router_actions_get_video_generation_result` (Get Video Generation Result).
+1. If you need to use any LLM for a simple request — by default use the Plug and Play node `__pd_ai_gpt_router_actions_all_llm_models` (AI GPT Router / All LLM Models); it exposes all providers via OpenRouter. Default model: `deepseek/deepseek-v4-flash`. Don't use "free" models — they are rate limited. For ChatGPT / GPT-5 specifically use `__pd_chatgpt_actions_send_message_to_chatgpt` [Plug and Play]. On that node set `user_prompt` and, when you are choosing them, `system_prompt` and `model`. Leave `temperature`, `frequency_penalty`, `presence_penalty`, `top_p`, `reasoning_effort`, `verbosity`, and `structured_output` unset unless the user asked for that control. Do not send `"0"`, `""`, `{{0}}`, or `{{floor(0)}}` into those fields. If the run still fails on a numeric field, switch that step to AI GPT Router and stop editing the numeric keys. On All LLM Models the keys are `userPrompt`, `systemPrompt`, `model`, `temperature` (a string), and the answer is in `{{$Llm.result.choices.[0].message.content}}`.
+2. If you need to generate an image — by default use `__pd_ai_image_generation_router_actions_all_image_generation_models` (AI Image Generation Router, all models switchable) [Plug and Play]. For a wider model selection via OpenRouter (Nano Banana, GPT, Flux and more) use `__pd_ai_gpt_router_actions_all_image_generation_models` (AI GPT Router / All Image Generation Models) [Plug and Play] and set `model` yourself, for example `google/gemini-2.5-flash-image` (the preset `openai/gpt-5-image-mini` answers 404). File paths of both nodes are in **[Working with Files](working_with_files.md)**. For maximum quality use `__pd_openai_image_generation_actions_generate_image_new` (GPT Image 2.0) [Plug and Play]. If you need to generate a video — use `__pd_ai_gpt_router_actions_all_video_generation_models` (AI GPT Router / All Video Generation Models) [Plug and Play]; first generate the video prompt itself via an LLM node rather than passing raw user input directly into the generator, and since video generation is asynchronous, always follow it with `__pd_ai_gpt_router_actions_get_video_generation_result` (Get Video Generation Result).
 3. If you need to extract text from an image or PDF (OCR) — use `__pd_ai_deepseek_actions_ocr_v2` (DeepSeek OCR) [Plug and Play].
 4. If you need to enrich a contact, find an email, phone, or company data — follow this decision flow:
    - First call `__pd_data_enrichment_actions_get_available_enrichments` (Get Available Enrichments) to see which enrichments are available before configuring anything.
@@ -755,15 +685,16 @@ If they named a specific account (“my Gmail”, “our HubSpot”), use that a
    - Only when the task is complex and genuinely requires combining many providers/endpoints — use `__pd_data_enrichment_actions_run_waterfall_task` (Run Waterfall Task) [Plug and Play]. Since it runs asynchronously, always follow it with `__pd_data_enrichment_actions_get_waterfall_task_result` (Get Waterfall Task Result) to retrieve the final output.
 5. If you need any LinkedIn data (profiles, companies, jobs, posts, search — 35 actions) — call `search_node_types` with query `"LinkedIn Data Scraper"` and pick the matching action. No LinkedIn credentials needed [Plug and Play].
 6. If you need Text to Speech — use `__pd_ai_gpt_router_actions_all_text_to_speech_models` (AI GPT Router / All Text-to-Speech Models, aggregates OpenAI, ElevenLabs and more via OpenRouter) [Plug and Play].
-7. If you need Speech to Text (transcription) — use `__pd_ai_gpt_router_actions_all_transcription_models` (AI GPT Router / All Transcription Models, aggregates Whisper and more via OpenRouter) [Plug and Play].
+7. If you need Speech to Text (transcription) — use `__pd_ai_gpt_router_actions_all_transcription_models` (AI GPT Router / All Transcription Models, aggregates Whisper and more via OpenRouter) [Plug and Play]. It detects the format by `filename`: write a name with a supported extension yourself. Telegram voice files arrive as `.oga` and are refused, the same file named `voice.ogg` is accepted.
 8. If the user does not specify or imply a trigger, default to the `run_once` (Trigger on Run once) trigger so they can run the whole scenario with `run_scenario_once`. For clearly manual or one-off tasks (a single lookup, a one-time research, a one-time transformation) — always use `run_once`, do not default to `webhook` unless the user explicitly wants an externally triggered scenario. Right after the `run_once` trigger, add a `set_variables` node pre-filled with the task's input parameters so the user can easily find and edit them before re-running.
-   `set_variables` output is NOT wrapped — its output equals the variables object itself. If you set `{"topic": "Hello"}` on a node named `Vars`, the reference is `{{$Vars.topic}}`, NOT `{{$Vars.variables.topic}}`. Confirm the exact path via `run_node_once` (`compactOutput: false`) before referencing it downstream.
+   `set_variables` output is NOT wrapped — its output equals the variables object itself. If you set `{"topic": "Hello"}` on a node named `Vars`, the reference is `{{$Vars.topic}}`, NOT `{{$Vars.variables.topic}}`.
 9. If the user asks to search the internet — use `__pd_perplexity_actions_search` (Perplexity Search) by default [Plug and Play]. For deep research or semantic search use `__pd_exa_actions_search` (Exa Search) [Plug and Play]. `__pd_soax_actions-google-search` (SOAX Google Search) and `__pd_serper_actions_google_search` (Serper Google Search) return a list of links by keyword only — use them only when that is exactly what the user needs [Plug and Play]. To get content from a specific URL use `__pd_firecrawl_actions_scrape_website_v2` (Firecrawl Scrape) [Plug and Play]. Only when the page needs a real browser session (interaction — clicks, forms, login, multi-step navigation — or a screenshot) use a Headless Browser node from `search_node_types` instead.
 10. Before creating a JS node — check whether the task can be solved with the Template Evaluator (`operators.md`) or the Iterator node (`iterator_node.md`) for per-item loops.
 11. Prefer linear flow: keep the scenario a simple linear chain and only connect multiple routes into/out of a single node when the logic genuinely requires branching or merging.
-12. Prefer Structured Output for LLM nodes (AI GPT Router / All LLM Models, AI Agent, etc.): when a downstream node needs specific fields from the model's response, enable Structured Output and define a correct Output JSON Schema instead of parsing free text. Before writing the schema, read the example in that parameter's field description from `search_node_types` `params` and follow that exact format.
-13. On AI GPT Router and the AI Agent, default Temperature to `0.3` unless the user specifies a different value — a low temperature keeps automation output deterministic and reliable. On native ChatGPT, omit Temperature (item 1).
+12. When a downstream node needs specific fields from the model's response, enable Structured Output and define a correct Output JSON Schema instead of parsing free text. Before writing the schema, read the example in that parameter's field description from `search_node_types` `params` and follow that exact format. On All LLM Models the keys are `structuredOutput` and `responseFormatJSON`, the fields are read as `{{$Llm.result.choices.[0].message.content.field}}`. **Exception: an AI Agent on a DeepSeek model with tools.** With Structured Output on it never calls the tools and invents the answer. Either keep plain text and extract the fields with a following All LLM Models node, or choose GPT-4.1, Claude Haiku 4.5 or Gemini 3.8 Flash, where both work together.
+13. On AI GPT Router and the AI Agent, default Temperature to `"0.3"` unless the user specifies a different value — a low temperature keeps automation output deterministic and reliable. On native ChatGPT, omit Temperature (item 1).
 14. If you need to process audio (transformation, analysis, not transcription) — use `__pd_ai_gpt_router_actions_all_audio_models` (AI GPT Router / All Audio Models, aggregates OpenAI, Google and more via OpenRouter) [Plug and Play].
+15. Before writing JavaScript for data, check the built-in `Core` nodes: Convert Spreadsheet to JSON (XLSX, CSV), JSON Parse, JMESPath, Split PDF, Base64 to Binary and back.
 
 ---
 
@@ -781,5 +712,6 @@ Read the relevant file before using the feature.
 - **[AI Agent](ai_agent_node.md)** — Tool-calling AI Agent and connected tools.
 - **[Operators and functions](operators.md)** — Template operators and functions.
 - **[MCP Trigger](mcp_trigger_node.md)** — Scenario that exposes an MCP server.
-- **[Working with Files](working_with_files.md)** — Binary paths must end with `content` / `extension` / `filename`; Gmail attachments; JS file paths.
+- **[Working with Files](working_with_files.md)** — Binary paths must end with `content` / `extension` / `filename`; Gmail attachments; JS file paths; files from a webhook form.
+- **[Data and app nodes](data_and_app_nodes.md)** — Google Sheets rows and empty cells, knowledge base (RAG), global variables, Telegram and Calendar required values.
 - **[Stickers](stickers.md)** — One overview canvas note on the finished scenario. Not a graph step.
